@@ -1,11 +1,14 @@
 """Запись в ClickHouse: буфер, пакетная вставка, переживание недоступной базы."""
 
+import json
 import logging
+import sqlite3
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -288,6 +291,51 @@ def hourly_counts(client: Any, database: str, hours: int) -> list[Any]:
     return list(result.result_rows)
 
 
+class CrossingQueue:
+    """Хранит проезды до подтверждения вставки в их целевую базу."""
+
+    def __init__(self, path: Path, cfg: ClickHouseConfig):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._path = path
+        self._destination = json.dumps([cfg.secure, cfg.host, cfg.port, cfg.database])
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    destination TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS queue_destination ON queue(destination, id)")
+
+    def add(self, row: list[Any]) -> None:
+        payload = json.dumps(row, default=str)
+        with closing(sqlite3.connect(self._path)) as db, db:
+            db.execute(
+                "INSERT INTO queue(destination, payload) VALUES (?, ?)",
+                (self._destination, payload),
+            )
+
+    def batch(self, limit: int) -> list[tuple[int, list[Any]]]:
+        with closing(sqlite3.connect(self._path)) as db:
+            records = db.execute(
+                "SELECT id, payload FROM queue WHERE destination = ? ORDER BY id LIMIT ?",
+                (self._destination, limit),
+            ).fetchall()
+        batch = []
+        for key, payload in records:
+            row = json.loads(payload)
+            row[0] = datetime.fromisoformat(row[0])
+            row[4] = uuid.UUID(row[4])
+            row[5] = uuid.UUID(row[5])
+            batch.append((key, row))
+        return batch
+
+    def acknowledge(self, ids: list[int]) -> None:
+        with closing(sqlite3.connect(self._path)) as db, db:
+            db.executemany("DELETE FROM queue WHERE id = ?", ((key,) for key in ids))
+
+
 class ClickHouseSink:
     """Копит строки в памяти и пишет их пачками в фоновом потоке.
 
@@ -301,6 +349,7 @@ class ClickHouseSink:
         cfg: ClickHouseConfig,
         client_factory: ClientFactory | None = None,
         clock: Callable[[], float] = time.monotonic,
+        queue_path: Path | None = None,
     ):
         """Создаёт буфер записи в ClickHouse. Ни подключения, ни фонового потока здесь ещё нет:
         поток запускает start(), а подключение происходит при первой записи.
@@ -314,6 +363,7 @@ class ClickHouseSink:
                 переполнении; по умолчанию time.monotonic.
         """
         self._cfg = cfg
+        self._queue = CrossingQueue(queue_path, cfg) if queue_path is not None else None
         # выбирается в момент вызова, чтобы default_client_factory можно было подменить
         self._client_factory = client_factory or default_client_factory
         self._clock = clock
@@ -335,6 +385,8 @@ class ClickHouseSink:
         """Запускает фоновый поток записи в ClickHouse. Поток фоновый (daemon), поэтому не мешает
         завершению программы.
         """
+        if self._queue is not None:
+            self._wake.set()
         self._thread.start()
 
     def stop(self, timeout: float | None = None) -> None:
@@ -353,7 +405,13 @@ class ClickHouseSink:
         if self._thread.is_alive():
             self._thread.join(timeout)
         if not self.flush():
-            log.error("В ClickHouse не записаны %d строк: база недоступна", self.pending())
+            log.error("Запись в ClickHouse не завершена. Строк в памяти: %d", self.pending())
+        if self._queue is not None:
+            try:
+                if self._queue.batch(1):
+                    log.info("Оставшиеся проезды сохранены в дисковой очереди ClickHouse")
+            except sqlite3.Error:
+                log.exception("Не удалось проверить дисковую очередь ClickHouse")
 
     def add(self, table: str, row: list[Any]) -> None:
         """Кладёт строку в буфер таблицы. Сама запись в базу происходит позже в фоновом потоке:
@@ -366,6 +424,9 @@ class ClickHouseSink:
             table: имя таблицы: EVENTS, TRACKS или POINTS.
             row: значения колонок в порядке COLUMNS[table] (см. event_row, track_row, point_row).
         """
+        if table == CROSSINGS and self._queue is not None:
+            self._queue.add(row)
+            return
         with self._lock:
             self._buffers[table].append(row)
             self._trim()
@@ -408,11 +469,22 @@ class ClickHouseSink:
             remaining = {table: list(rows) for table, rows in self._buffers.items() if rows}
             for buffer in self._buffers.values():
                 buffer.clear()
-        if not remaining:
-            return True
-
         try:
+            batch = self._queue.batch(self._cfg.batch_size) if self._queue is not None else []
+            if not batch and not remaining:
+                return True
             client = self._connect()
+            if batch:
+                client.insert(
+                    CROSSINGS,
+                    [row for _, row in batch],
+                    column_names=COLUMNS[CROSSINGS],
+                    database=self._cfg.database,
+                )
+                assert self._queue is not None
+                self._queue.acknowledge([key for key, _ in batch])
+                if len(batch) == self._cfg.batch_size:
+                    self._wake.set()
             for table in list(remaining):
                 client.insert(
                     table,

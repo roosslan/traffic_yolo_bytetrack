@@ -170,3 +170,10 @@ def test_no_lines_means_no_crossings():
     )
     for i, x in enumerate([30, 70]):
         registry.update([at(1, x)], FRAME, now=float(i))
+
+
+def test_old_crossing_does_not_hide_next_car():
+    _, crossings, step = make(merge_distance={"headlights": 0.3})
+    for t, first, second in [(0.0, 40, 20), (0.1, 53, 25), (0.8, 63, 45), (1.0, 70, 53)]:
+        step(t, [at(1, first, name="headlights"), at(2, second, name="headlights")])
+    assert [c[0] for c in crossings] == [1, 2]

@@ -82,6 +82,7 @@ class HeadlightsConfig:
     # проезд - повтор, если рядом (ближе стольких px) едет только что засчитанная цель:
     # фары и габариты одной машины - два пятна друг за другом; 0 - не склеивать
     merge_distance: float = 100.0
+    merge_window_sec: float = 0.75
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ class ClickHouseConfig:
     flush_interval_sec: float = 2.0  # ...или когда прошло столько секунд
     max_buffer_rows: int = 100_000  # если ClickHouse недоступен, копим не больше стольких строк
     connect_timeout_sec: float = 5.0
+    crossings_queue: str = "data/crossings.sqlite3"
 
 
 @dataclass(frozen=True)
@@ -388,6 +390,10 @@ def _validate(config: Config) -> None:
     _require(0 < hl.background_alpha <= 1, "[headlights] background_alpha должен быть в (0, 1]")
     _require(hl.max_match_distance > 0, "[headlights] max_match_distance должен быть > 0")
     _require(hl.max_missed_frames >= 0, "[headlights] max_missed_frames должен быть >= 0")
+    _require(
+        0 < hl.merge_window_sec < float("inf"),
+        "[headlights] merge_window_sec должен быть конечным и > 0",
+    )
     _require(hl.merge_distance >= 0, "[headlights] merge_distance должен быть >= 0")
 
     names = [line.name for line in config.lines]
@@ -425,6 +431,7 @@ def _validate(config: Config) -> None:
 
     _require(bool(snap.directory), "[snapshots] directory не должен быть пустым")
 
+    _require(bool(ch.crossings_queue.strip()), "[clickhouse] crossings_queue не может быть пустым")
     _require(bool(ch.host), "[clickhouse] host не должен быть пустым")
     _require(1 <= ch.port <= 65535, "[clickhouse] port должен быть в диапазоне 1..65535")
     _require(

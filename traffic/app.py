@@ -3,6 +3,7 @@
 import argparse
 import importlib.metadata
 import logging
+import sqlite3
 import sys
 import time
 import uuid
@@ -11,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from traffic import storage
+from traffic import evaluation, storage
 from traffic.capture import LatestFrameReader, make_rtsp_capture
 from traffic.config import Config, ConfigError, load_config, redact_url
 from traffic.counter import Zone
@@ -23,7 +24,7 @@ from traffic.overlay import annotated, draw_status, draw_tracks, draw_zone
 from traffic.pipeline import TrackingWorker
 from traffic.recorder import TargetRecorder
 from traffic.snapshots import SnapshotWriter
-from traffic.tracks import TrackRegistry
+from traffic.tracks import Crossing, Track, TrackRegistry, TrackView
 
 log = logging.getLogger("traffic")
 
@@ -78,6 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="HOURS",
         help="показать число проездов по часам за последние HOURS часов (по умолчанию 24)",
     )
+    parser.add_argument("--crossings-csv", type=Path, help="выгрузить проезды из --video в CSV")
+    parser.add_argument("--reference-csv", type=Path, help="сверить --video с ручной разметкой")
     return parser
 
 
@@ -133,7 +136,13 @@ def main(argv: list[str] | None = None) -> int:
         код завершения процесса: 0 - успех; 1 - ошибка работы (самопроверка не пройдена, модель не
         загрузилась, ClickHouse недоступен, видео не открылось); 2 - ошибка в конфигурации.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (args.crossings_csv or args.reference_csv) and (
+        not args.video or args.self_test or args.init_db
+        or args.list is not None or args.counts is not None
+    ):
+        parser.error("--crossings-csv и --reference-csv требуют режима --video")
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S"
     )
@@ -159,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.init_db or args.list is not None or args.counts is not None:
         return database_command(config, init=args.init_db, count=args.list, hours=args.counts)
     if args.video:
+        if args.crossings_csv or args.reference_csv:
+            return evaluate_video(config, Path(args.video), args.crossings_csv, args.reference_csv)
         return run_video(config, Path(args.video), headless=args.headless)
     return run(config, headless=args.headless)
 
@@ -249,6 +260,7 @@ def build_pipeline(
     sink: storage.ClickHouseSink | None,
     clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
+    on_crossing: Callable[[Crossing], None] | None = None,
 ) -> tuple[DayNightTracker, TrackRegistry, TargetRecorder, Zone]:
     """Собирает общую для камеры и видеофайла часть: детектор день/ночь, место подсчёта,
     реестр целей и обработчик событий (снимки, журнал, ClickHouse).
@@ -273,14 +285,22 @@ def build_pipeline(
         snapshots=SnapshotWriter(snaps.directory) if snaps.enabled else None,
         annotate=(lambda frame, views: annotated(frame, views, zone)) if snaps.annotate else None,
     )
+    def record_crossing(
+        track: Track, crossing: Crossing, frame: Any, views: list[TrackView]
+    ) -> None:
+        if on_crossing is not None:
+            on_crossing(crossing)
+        recorder.on_crossed(track, crossing, frame, views)
+
     registry = TrackRegistry(
         on_captured=recorder.on_captured,
         on_point=recorder.on_point,
         on_lost=recorder.on_lost,
-        on_crossed=recorder.on_crossed,
+        on_crossed=record_crossing,
         zone=zone,
         # в конфигурации - пиксели рабочего кадра ночного детектора, реестру нужна доля ширины
         merge_distance={HEADLIGHTS: hl.merge_distance / hl.work_width},
+        merge_window_sec=hl.merge_window_sec,
         confirm_hits=trk.confirm_hits,
         lost_timeout=trk.lost_timeout_sec,
         points_interval=trk.points_interval_sec,
@@ -319,7 +339,13 @@ def run(config: Config, headless: bool) -> int:
         0 после штатной остановки, 1 если не удалось загрузить модель.
     """
     ch, cam = config.clickhouse, config.camera
-    sink = storage.ClickHouseSink(ch) if ch.enabled else None
+    try:
+        sink = (
+            storage.ClickHouseSink(ch, queue_path=Path(ch.crossings_queue)) if ch.enabled else None
+        )
+    except (OSError, sqlite3.Error):
+        log.exception("Не удалось открыть дисковую очередь проездов")
+        return 1
     detector, registry, recorder, zone = build_pipeline(config, sink)
     try:
         started = time.monotonic()
@@ -371,7 +397,45 @@ def run(config: Config, headless: bool) -> int:
     return 0
 
 
-def run_video(config: Config, path: Path, headless: bool) -> int:
+def evaluate_video(
+    config: Config, path: Path, output: Path | None, reference: Path | None
+) -> int:
+    detected: list[evaluation.Event] = []
+    try:
+        labels = {(line.name, direction) for line in config.lines for direction in line.directions}
+        if not labels:
+            raise ValueError("Для сверки видео задайте линии подсчёта")
+        expected = evaluation.read_events(reference) if reference is not None else []
+        if unknown := {(line, direction) for line, direction, _ in expected} - labels:
+            raise ValueError(f"В эталоне есть неизвестные линии или направления: {unknown}")
+        if output is not None and output.exists():
+            raise FileExistsError(f"Файл уже существует: {output}")
+        result = run_video(
+            config, path, headless=True,
+            on_crossing=lambda c: detected.append((c.line, c.direction, c.mono)),
+        )
+        if result:
+            return result
+        if output is not None:
+            evaluation.write_events(output, detected)
+        if reference is not None:
+            for (line, direction), (matched, missed, extra) in evaluation.compare(
+                expected, detected, labels
+            ).items():
+                log.info(
+                    "%s / %s: совпало %d, пропущено %d, лишних %d",
+                    line, direction, matched, missed, extra,
+                )
+        return 0
+    except (OSError, ValueError):
+        log.exception("Не удалось выполнить сверку видео")
+        return 1
+
+
+def run_video(
+    config: Config, path: Path, headless: bool,
+    on_crossing: Callable[[Crossing], None] | None = None,
+) -> int:
     """Обрабатывает видеофайл кадр за кадром, без пропусков, и пишет итог в журнал. Время
     берётся из самого видео (номер кадра / частота кадров), поэтому результат не зависит от
     скорости компьютера. ClickHouse не используется; снимки пишутся, как настроено
@@ -402,6 +466,7 @@ def run_video(config: Config, path: Path, headless: bool) -> int:
         sink=None,
         clock=lambda: video_time[0],
         wall_clock=lambda: started_wall + video_time[0],
+        on_crossing=on_crossing,
     )
     try:
         detector.load()

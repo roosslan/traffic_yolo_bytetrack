@@ -57,6 +57,7 @@ class Crossing:
     reported: bool = False  # проезд уже обработан (сообщён или признан повтором)
     duplicate_of: int | None = None  # номер цели, повтором которой признан этот проезд
     snapshot: str = ""  # путь к снимку проезда
+    mono: float = 0.0  # время пересечения по монотонным часам
 
 
 @dataclass
@@ -155,6 +156,7 @@ class TrackRegistry:
         points_interval: float = 0.5,
         trail_length: int = 40,
         clock: Callable[[], float] = time.monotonic,
+        merge_window_sec: float = 0.75,
         wall_clock: Callable[[], float] = time.time,
     ):
         """Создаёт пустой реестр целей.
@@ -198,6 +200,7 @@ class TrackRegistry:
         self._on_crossed = on_crossed
         self._zone = zone
         self._merge_distance = merge_distance or {}
+        self._merge_window_sec = merge_window_sec
         self._frame_width = 1.0  # ширина последнего кадра: в ней меряется merge_distance
         self._confirm_hits = confirm_hits
         self._lost_timeout = lost_timeout
@@ -247,7 +250,7 @@ class TrackRegistry:
                 else:
                     previous = box_center(track.last_box)
                     self._add(track, obs, now, wall)
-                    self._check_crossing(track, previous, wall)
+                    self._check_crossing(track, previous, wall, now)
 
                 if not track.captured and track.streak >= self._confirm_hits:
                     track.captured_at = wall
@@ -378,7 +381,7 @@ class TrackRegistry:
         track.conf_sum += obs.conf
         track.conf_max = max(track.conf_max, obs.conf)
 
-    def _check_crossing(self, track: Track, previous: Point, wall: float) -> None:
+    def _check_crossing(self, track: Track, previous: Point, wall: float, now: float) -> None:
         """Для каждой линии, которую цель ещё не пересекала, проверяет проезд (см.
         CountingLine.crossing_from): последний шаг пути прошёл через отрезок линии, а место
         появления цели - по другую сторону от текущего положения. Направление считается от
@@ -400,7 +403,7 @@ class TrackRegistry:
                 continue
             direction = line.crossing_from(start, previous, current)
             if direction is not None:
-                track.crossings[line.name] = Crossing(line.name, direction, wall)
+                track.crossings[line.name] = Crossing(line.name, direction, wall, mono=now)
 
     def _leader(self, track: Track, crossing: Crossing, now: float) -> Track | None:
         """Ищет уже засчитанную цель, повтором которой может быть проезд track (см.
@@ -426,6 +429,7 @@ class TrackRegistry:
                 or theirs is None
                 or not theirs.reported
                 or theirs.duplicate_of is not None
+                or not 0 <= crossing.mono - theirs.mono <= self._merge_window_sec
                 or theirs.direction != crossing.direction
                 or other.class_name != track.class_name
                 or now - other.last_mono > 0.5  # цель должна быть видна сейчас
