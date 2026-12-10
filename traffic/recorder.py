@@ -104,8 +104,8 @@ class TargetRecorder:
             views: все цели на этом кадре, чтобы нарисовать их на снимке.
         """
         if self._snapshots is not None and frame is not None:
-            image = self._annotate(frame, views) if self._annotate else frame
             try:
+                image = self._annotate(frame, views) if self._annotate else frame
                 path = self._snapshots.save(
                     image,
                     self._snapshot_time(crossing),

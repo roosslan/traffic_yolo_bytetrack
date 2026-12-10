@@ -380,3 +380,25 @@ def test_retry_delay_grows_and_is_capped():
 def test_retry_delay_survives_thousands_of_failures():
     """База недоступна много часов: раньше 2**failures переполнял float и ронял поток записи."""
     assert retry_delay(2.0, 5000) == 30.0
+
+
+def test_crossings_survive_restart_and_failed_insert(tmp_path):
+    client = FakeClient()
+    cfg = ClickHouseConfig(create_schema=False)
+    path = tmp_path / "queue.sqlite3"
+    row = [
+        storage.utc(1001), "cam", "main", "right", uuid.uuid4(), uuid.uuid4(),
+        1, "car", 0.9, "capture/a.jpg",
+    ]
+    first = ClickHouseSink(cfg, client_factory=lambda _: client, queue_path=path)
+    first.add(storage.CROSSINGS, row)
+    client.fail_inserts = True
+    assert not first.flush()
+
+    client.fail_inserts = False
+    second = ClickHouseSink(cfg, client_factory=lambda _: client, queue_path=path)
+    assert second.flush()
+    assert second.flush()
+    assert client.inserts == [
+        (storage.CROSSINGS, [row], storage.COLUMNS[storage.CROSSINGS], cfg.database)
+    ]
